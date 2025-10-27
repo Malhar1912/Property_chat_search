@@ -1,22 +1,37 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 import pandas as pd
 import re
 import os
 from typing import List, Optional, Dict, Any
 import uvicorn
+import logging
+from datetime import datetime
 
 # LangChain Imports
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_google_genai import ChatGoogleGenerativeAI
 
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
 # Configuration
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+ENV = os.getenv("ENV", "production")
+PORT = int(os.getenv("PORT", 8000))
+
+# CORS Configuration
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 
 if not GOOGLE_API_KEY:
-    print("WARNING: GOOGLE_API_KEY environment variable not set. LLM features may not work.")
+    logger.warning("GOOGLE_API_KEY not set. LLM features will be disabled.")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CSV_DIR = os.path.join(BASE_DIR, "data")
@@ -26,20 +41,40 @@ PROJECT_CSV = os.path.join(CSV_DIR, "project.csv")
 CONFIG_CSV = os.path.join(CSV_DIR, "ProjectConfiguration.csv")
 VARIANT_CSV = os.path.join(CSV_DIR, "ProjectConfigurationVariant.csv")
 
-app = FastAPI(title='Property Chat + Search')
+# Initialize FastAPI
+app = FastAPI(
+    title='Property Search API',
+    description='AI-powered property search with natural language queries',
+    version='1.0.0',
+    docs_url='/api/docs' if ENV == 'development' else None,
+    redoc_url='/api/redoc' if ENV == 'development' else None
+)
 
 # Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# Global exception handler
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled exception: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "Internal server error",
+            "message": str(exc) if ENV == 'development' else "An error occurred processing your request"
+        }
+    )
+
+# Request/Response Models
 class QueryIn(BaseModel):
-    query: str
-    top_k: Optional[int] = 10
+    query: str = Field(..., min_length=1, max_length=500, description="Search query")
+    top_k: Optional[int] = Field(10, ge=1, le=50, description="Number of results to return")
 
 class Card(BaseModel):
     title: str
@@ -57,107 +92,126 @@ class SearchResponse(BaseModel):
     filters: Dict[str, Optional[Any]]
     llm_response: Optional[str] = None
     response_type: str
+    timestamp: str = Field(default_factory=lambda: datetime.utcnow().isoformat())
+
+class HealthResponse(BaseModel):
+    status: str
+    message: str
+    data_loaded: bool
+    total_records: int
+    llm_enabled: bool
+    timestamp: str
+
+# Global data store
+DATA = pd.DataFrame()
 
 def load_data() -> pd.DataFrame:
-    """Loads and merges data from various CSVs."""
+    """Loads and merges data from CSV files with error handling."""
     try:
-        print(f"Loading data from: {CSV_DIR}")
-        print(f"PROJECT_CSV: {PROJECT_CSV}")
-        print(f"File exists: {os.path.exists(PROJECT_CSV)}")
+        logger.info(f"Loading data from: {CSV_DIR}")
+        
+        # Check if files exist
+        for csv_file, name in [(PROJECT_CSV, "Project"), (CONFIG_CSV, "Config"), (VARIANT_CSV, "Variant")]:
+            if not os.path.exists(csv_file):
+                raise FileNotFoundError(f"{name} CSV not found at: {csv_file}")
         
         proj = pd.read_csv(PROJECT_CSV, low_memory=False)
         config = pd.read_csv(CONFIG_CSV, low_memory=False)
         variant = pd.read_csv(VARIANT_CSV, low_memory=False)
         
-        print(f"Loaded {len(proj)} projects, {len(config)} configs, {len(variant)} variants")
-    except FileNotFoundError as e:
-        print(f"ERROR: CSV file not found: {e}")
-        raise RuntimeError(f"Required CSV file not found. Please ensure data directory exists at {CSV_DIR}") from e
-    except Exception as e:
-        print(f"ERROR loading CSV files: {e}")
-        raise RuntimeError(f"Error loading CSV files: {e}") from e
+        logger.info(f"Loaded {len(proj)} projects, {len(config)} configs, {len(variant)} variants")
+        
+        # Clean column names
+        proj.columns = [c.strip() for c in proj.columns]
+        config.columns = [c.strip() for c in config.columns]
+        variant.columns = [c.strip() for c in variant.columns]
 
-    # Clean column names
-    proj.columns = [c.strip() for c in proj.columns]
-    config.columns = [c.strip() for c in config.columns]
-    variant.columns = [c.strip() for c in variant.columns]
+        # Merge dataframes
+        merged = variant.merge(config, left_on='configurationId', right_on='id', how='left', suffixes=('_var','_conf'))
+        enriched = merged.merge(proj, left_on='projectId', right_on='id', how='left', suffixes=('_var','_proj'))
 
-    # Merge dataframes
-    merged = variant.merge(config, left_on='configurationId', right_on='id', how='left', suffixes=('_var','_conf'))
-    enriched = merged.merge(proj, left_on='projectId', right_on='id', how='left', suffixes=('_var','_proj'))
-
-    def extract_city(slug: Optional[str]) -> Optional[str]:
-        if pd.isna(slug) or not isinstance(slug, str): return None
-        parts = slug.split('-')
-        for p in reversed(parts[-5:]):
-            if p.isalpha() and len(p) > 1:
-                return p.title()
-        return None
-
-    enriched['slug'] = enriched['slug'].fillna('')
-    enriched['parsed_city'] = enriched['slug'].apply(extract_city)
-
-    def extract_locality(slug: Optional[str], city: Optional[str]) -> Optional[str]:
-        if pd.isna(slug) or not isinstance(slug, str) or not city: return None
-        parts = slug.split('-')
-        city_lower = city.lower()
-        for i in range(len(parts)-1, -1, -1):
-            if parts[i] == city_lower and i - 1 >= 0:
-                locality_part = parts[i-1].replace('_',' ').title()
-                if locality_part.lower() not in [city_lower, 'sector', 'road', 'extension']:
-                    return locality_part
-        if len(parts) >= 3:
-            return parts[-3].replace('_',' ').title()
-        return None
-
-    enriched['parsed_locality'] = enriched.apply(lambda r: extract_locality(str(r['slug']), r['parsed_city']), axis=1)
-
-    def to_price_num(x: Any) -> Optional[float]:
-        try:
-            if pd.isna(x): return None
-            if isinstance(x, (int, float)): return float(x)
-            s = str(x).lower().replace(',', '').strip()
-            m = re.search(r'([\d\.]+)', s)
-            if m:
-                return float(m.group(1))
-        except (ValueError, TypeError):
+        # City extraction
+        def extract_city(slug: Optional[str]) -> Optional[str]:
+            if pd.isna(slug) or not isinstance(slug, str): 
+                return None
+            parts = slug.split('-')
+            for p in reversed(parts[-5:]):
+                if p.isalpha() and len(p) > 1:
+                    return p.title()
             return None
-        return None
 
-    if 'price' in enriched.columns:
-        enriched['price_num'] = enriched['price'].apply(to_price_num)
-    else:
-        enriched['price_num'] = None
+        enriched['slug'] = enriched['slug'].fillna('')
+        enriched['parsed_city'] = enriched['slug'].apply(extract_city)
 
-    def possession_status(row: pd.Series) -> str:
-        st = str(row.get('status','')).lower()
-        pd_date = row.get('possessionDate', None)
+        # Locality extraction
+        def extract_locality(slug: Optional[str], city: Optional[str]) -> Optional[str]:
+            if pd.isna(slug) or not isinstance(slug, str) or not city: 
+                return None
+            parts = slug.split('-')
+            city_lower = city.lower()
+            for i in range(len(parts)-1, -1, -1):
+                if parts[i] == city_lower and i - 1 >= 0:
+                    locality_part = parts[i-1].replace('_',' ').title()
+                    if locality_part.lower() not in [city_lower, 'sector', 'road', 'extension']:
+                        return locality_part
+            if len(parts) >= 3:
+                return parts[-3].replace('_',' ').title()
+            return None
+
+        enriched['parsed_locality'] = enriched.apply(
+            lambda r: extract_locality(str(r['slug']), r['parsed_city']), 
+            axis=1
+        )
+
+        # Price conversion
+        def to_price_num(x: Any) -> Optional[float]:
+            try:
+                if pd.isna(x): 
+                    return None
+                if isinstance(x, (int, float)): 
+                    return float(x)
+                s = str(x).lower().replace(',', '').strip()
+                m = re.search(r'([\d\.]+)', s)
+                if m:
+                    return float(m.group(1))
+            except (ValueError, TypeError):
+                return None
+            return None
+
+        enriched['price_num'] = enriched.get('price', pd.Series([None]*len(enriched))).apply(to_price_num)
+
+        # Possession status
+        def possession_status(row: pd.Series) -> str:
+            st = str(row.get('status','')).lower()
+            pd_date = row.get('possessionDate', None)
+            
+            if pd_date and pd.notna(pd_date) and str(pd_date).strip():
+                return 'Ready'
+            
+            if 'ready' in st or 'completed' in st:
+                return 'Ready'
+            if 'under' in st or 'ongoing' in st or 'offplan' in st:
+                return 'Under Construction'
+            return 'Unknown'
+
+        enriched['possession_status'] = enriched.apply(possession_status, axis=1)
+        enriched['customBHK'] = enriched.get('customBHK', pd.Series([''] * len(enriched))).fillna('')
+        enriched['type'] = enriched.get('type', pd.Series([''] * len(enriched))).fillna('')
+        enriched['projectName'] = enriched.get('projectName', pd.Series([''] * len(enriched))).fillna('')
+
+        logger.info(f"Data enrichment complete: {len(enriched)} total records")
+        return enriched
         
-        if pd_date and pd.notna(pd_date) and str(pd_date).strip() != '':
-            return 'Ready'
-        
-        if 'ready' in st or 'completed' in st:
-            return 'Ready'
-        if 'under' in st or 'ongoing' in st or 'offplan' in st:
-            return 'Under Construction'
-        return 'Unknown'
+    except FileNotFoundError as e:
+        logger.error(f"CSV file not found: {e}")
+        raise
+    except Exception as e:
+        logger.error(f"Error loading data: {e}", exc_info=True)
+        raise
 
-    enriched['possession_status'] = enriched.apply(possession_status, axis=1)
-    enriched['customBHK'] = enriched.get('customBHK', pd.Series([''] * len(enriched))).fillna('')
-    enriched['type'] = enriched.get('type', pd.Series([''] * len(enriched))).fillna('')
-    enriched['projectName'] = enriched.get('projectName', pd.Series([''] * len(enriched))).fillna('')
-
-    print(f"Data loaded successfully: {len(enriched)} total records")
-    return enriched
-
-# Load data once at startup
-try:
-    DATA = load_data()
-except RuntimeError as e:
-    print(f"Failed to load initial data: {e}")
-    DATA = pd.DataFrame()
-
+# Filter parsing functions
 def parse_budget(q: str) -> Optional[int]:
+    """Extract budget from query string."""
     s = q.replace(',', '')
     m = re.search(r'under\s*₹?\s*([\d\.]+)\s*(cr|crore|l|lak|lakh|lacs|k)?', s, flags=re.I)
     if m:
@@ -181,20 +235,25 @@ def parse_budget(q: str) -> Optional[int]:
     return None
 
 def parse_bhk(q: str) -> Optional[str]:
+    """Extract BHK configuration from query."""
     m = re.search(r'(\d)\s*-?\s*bhk', q, flags=re.I)
-    if m: return f"{m.group(1)}BHK"
+    if m: 
+        return f"{m.group(1)}BHK"
     m2 = re.search(r'\b(1|2|3|4|5|6)\s+(?:bed|bedroom)', q, flags=re.I)
-    if m2: return f"{m2.group(1)}BHK"
+    if m2: 
+        return f"{m2.group(1)}BHK"
     return None
 
 def parse_possession(q: str) -> Optional[str]:
+    """Extract possession status from query."""
     if re.search(r'ready|ready to move|rtm|possession:\s*now', q, flags=re.I):
         return 'Ready'
-    if re.search(r'under construction|under-construction|off\s*plan|ongoing|possession in\s*\d{4}', q, flags=re.I):
+    if re.search(r'under construction|under-construction|off\s*plan|ongoing', q, flags=re.I):
         return 'Under Construction'
     return None
 
 def parse_filters_from_text(q: str) -> Dict[str, Optional[Any]]:
+    """Parse all filters from natural language query."""
     city: Optional[str] = None
     bhk: Optional[str] = None
     budget: Optional[int] = None
@@ -202,52 +261,59 @@ def parse_filters_from_text(q: str) -> Dict[str, Optional[Any]]:
     locality: Optional[str] = None
     project_name: Optional[str] = None
 
+    if DATA.empty:
+        return dict(city=city, bhk=bhk, budget=budget, possession=possession, 
+                   locality=locality, project_name=project_name)
+
     token_pattern = re.findall(r"[A-Za-z0-9\.]+", q)
     token_lower = [t.lower() for t in token_pattern]
 
-    cities_set = set(DATA['parsed_city'].dropna().str.lower().unique()) if 'parsed_city' in DATA.columns and not DATA.empty else set()
-    localities_set = set(DATA['parsed_locality'].dropna().str.lower().unique()) if 'parsed_locality' in DATA.columns and not DATA.empty else set()
-    project_names_set = set(DATA['projectName'].dropna().str.lower().unique()) if 'projectName' in DATA.columns and not DATA.empty else set()
+    cities_set = set(DATA['parsed_city'].dropna().str.lower().unique())
+    localities_set = set(DATA['parsed_locality'].dropna().str.lower().unique())
+    project_names_set = set(DATA['projectName'].dropna().str.lower().unique())
 
+    # Extract city
     for t in token_lower[::-1]:
         if t in cities_set:
             city = t.title()
             break
-            
+    
+    # Extract locality
     q_lower = q.lower()
-    if 'parsed_locality' in DATA.columns:
-        sorted_localities = sorted(list(localities_set), key=len, reverse=True)
-        for loc in sorted_localities:
-            if re.search(r'\b' + re.escape(loc) + r'\b', q_lower):
-                locality = loc.title()
-                break
+    sorted_localities = sorted(list(localities_set), key=len, reverse=True)
+    for loc in sorted_localities:
+        if re.search(r'\b' + re.escape(loc) + r'\b', q_lower):
+            locality = loc.title()
+            break
     
     budget = parse_budget(q)
     bhk = parse_bhk(q)
     possession = parse_possession(q)
 
-    if 'projectName' in DATA.columns:
-        sorted_project_names = sorted(list(project_names_set), key=len, reverse=True)
-        for p_name in sorted_project_names:
-            if re.search(r'\b' + re.escape(p_name) + r'\b', q_lower):
-                project_name = p_name.title()
-                break
+    # Extract project name
+    sorted_project_names = sorted(list(project_names_set), key=len, reverse=True)
+    for p_name in sorted_project_names:
+        if re.search(r'\b' + re.escape(p_name) + r'\b', q_lower):
+            project_name = p_name.title()
+            break
 
-    return dict(city=city, bhk=bhk, budget=budget, possession=possession, locality=locality, project_name=project_name)
+    return dict(city=city, bhk=bhk, budget=budget, possession=possession, 
+               locality=locality, project_name=project_name)
 
 def build_cards(df: pd.DataFrame, top_k: int = 10) -> List[Card]:
+    """Build property cards from DataFrame."""
     cards = []
     for _, r in df.head(top_k).iterrows():
-        title = r.get('projectName','') or r.get('projectName_proj','') or '' 
+        title = r.get('projectName','') or r.get('projectName_proj','') or 'Property'
         
         city_locality_parts = []
         if r.get('parsed_city'):
             city_locality_parts.append(str(r['parsed_city']))
         if r.get('parsed_locality'):
             city_locality_parts.append(str(r['parsed_locality']))
-        city_local = ' • '.join(city_locality_parts)
+        city_local = ' • '.join(city_locality_parts) if city_locality_parts else 'Location not specified'
         
-        bhk = r.get('customBHK') or r.get('type') or ''
+        bhk = r.get('customBHK') or r.get('type') or 'N/A'
         price_num = r.get('price_num')
         price_fmt = 'Price not listed'
         
@@ -260,7 +326,7 @@ def build_cards(df: pd.DataFrame, top_k: int = 10) -> List[Card]:
                 else:
                     price_fmt = f"₹{price_num:,.0f}"
             except (ValueError, TypeError):
-                price_fmt = 'Price not listed'
+                pass
         
         amenities = r.get('amenities') if 'amenities' in r.index else r.get('aboutProperty','')
         amenities_list = []
@@ -270,7 +336,7 @@ def build_cards(df: pd.DataFrame, top_k: int = 10) -> List[Card]:
 
         slug = r.get('slug') or ''
         
-        c = Card(
+        card = Card(
             title=title,
             city_locality=city_local,
             bhk=bhk,
@@ -278,40 +344,41 @@ def build_cards(df: pd.DataFrame, top_k: int = 10) -> List[Card]:
             project_name=r.get('projectName',''),
             possession_status=r.get('possession_status','Unknown'),
             amenities=amenities_list,
-            cta=f"/project/{slug}"
+            cta=f"/project/{slug}" if slug else "#"
         )
-        cards.append(c)
+        cards.append(card)
     return cards
 
 def summarize_results(df: pd.DataFrame, filters: Dict[str, Optional[Any]], expanded: bool = False) -> str:
+    """Generate summary text for search results."""
     n = len(df)
     parts: List[str] = []
 
     if n == 0:
-        parts.append("No results matched the filters.")
+        parts.append("No properties matched your search criteria.")
         if any(filters.values()):
-            parts.append("Try broadening your search criteria.")
+            parts.append("Try adjusting your filters for more results.")
         return ' '.join(parts)
 
-    parts.append(f"Found {n} matching listings.")
+    parts.append(f"Found {n} {'property' if n == 1 else 'properties'}.")
 
     applied_filters = [f"{k.replace('_', ' ').title()}: {v}" for k, v in filters.items() if v is not None]
     if applied_filters:
-        parts.append(f"Applied filters: {', '.join(applied_filters)}.")
+        parts.append(f"Filters: {', '.join(applied_filters)}.")
 
     if 'possession_status' in df.columns:
         counts = df['possession_status'].value_counts().to_dict()
         ready = counts.get('Ready', 0)
         uc = counts.get('Under Construction', 0)
         if ready:
-            parts.append(f"{ready} are Ready-to-move.")
+            parts.append(f"{ready} ready-to-move.")
         if uc:
-            parts.append(f"{uc} are Under Construction.")
+            parts.append(f"{uc} under construction.")
     
     if 'parsed_locality' in df.columns and not df['parsed_locality'].empty:
         top_local = df['parsed_locality'].dropna().value_counts().head(3).index.tolist()
         if top_local:
-            parts.append(f"Popular localities: {', '.join(top_local)}.")
+            parts.append(f"Top areas: {', '.join(top_local)}.")
     
     if 'price_num' in df.columns and df['price_num'].notna().any():
         pr = df['price_num'].dropna()
@@ -326,129 +393,166 @@ def summarize_results(df: pd.DataFrame, filters: Dict[str, Optional[Any]], expan
             else:
                 return f"₹{value:,.0f}"
 
-        pr_fmt = f"{format_price(mn)} – {format_price(mx)}"
-        parts.append(f"Price range: {pr_fmt}.")
+        parts.append(f"Price range: {format_price(mn)} – {format_price(mx)}.")
 
     if expanded:
-        parts.append("Some filters were relaxed to show more results.")
+        parts.append("Expanded search to show more results.")
         
     return ' '.join(parts)
 
-# Initialize LLM if API key is available
+# Initialize LLM
 llm = None
 llm_chat_chain = None
 
 if GOOGLE_API_KEY:
     try:
-        llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.3, google_api_key=GOOGLE_API_KEY)
+        llm = ChatGoogleGenerativeAI(
+            model="gemini-1.5-flash", 
+            temperature=0.3, 
+            google_api_key=GOOGLE_API_KEY
+        )
         llm_chat_prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are a helpful and friendly property assistant.
-            If the user asks a specific property search query (e.g., "3BHK in Pune under 1 Crore"), prioritize using the search functionality by extracting filters.
-            If the query is conversational or asks general knowledge questions about real estate or living, respond naturally.
-            Do not make up property details; if you cannot find specific properties, state so.
-            Keep your answers concise and informative.
+            ("system", """You are a helpful property search assistant.
+            For specific property searches, help users refine their query.
+            For general real estate questions, provide concise, helpful information.
+            Keep responses brief and actionable.
             """),
             ("human", "{query}")
         ])
         llm_chat_chain = llm_chat_prompt | llm | StrOutputParser()
-        print("LLM initialized successfully")
+        logger.info("LLM initialized successfully")
     except Exception as e:
-        print(f"Failed to initialize LLM: {e}")
+        logger.error(f"Failed to initialize LLM: {e}")
+
+# API Endpoints
+@app.get("/", response_model=HealthResponse)
+async def health_check():
+    """Health check endpoint."""
+    return HealthResponse(
+        status="healthy",
+        message="Property Search API is running",
+        data_loaded=not DATA.empty,
+        total_records=len(DATA),
+        llm_enabled=llm is not None,
+        timestamp=datetime.utcnow().isoformat()
+    )
 
 @app.post('/search', response_model=SearchResponse)
 async def search(query_in: QueryIn):
-    """API endpoint to search for properties based on a natural language query."""
-    print(f"Received query: {query_in.query}")
-    
-    if DATA.empty:
-        if not GOOGLE_API_KEY or not llm_chat_chain:
-            raise HTTPException(status_code=500, detail="Data not loaded and GOOGLE_API_KEY is not set.")
+    """Search for properties based on natural language query."""
+    try:
+        logger.info(f"Search query: {query_in.query}")
         
-        llm_response_text = await llm_chat_chain.ainvoke({"query": query_in.query + " (Note: Property data is currently unavailable.)"})
-        return SearchResponse(
-            summary="Property listings are currently unavailable.",
-            cards=[],
-            filters={},
-            llm_response=llm_response_text,
-            response_type='llm_chat'
-        )
+        if DATA.empty:
+            if not llm_chat_chain:
+                raise HTTPException(
+                    status_code=503, 
+                    detail="Service temporarily unavailable. Data not loaded."
+                )
+            
+            llm_response = await llm_chat_chain.ainvoke({
+                "query": query_in.query + " (Note: Property data is currently unavailable.)"
+            })
+            return SearchResponse(
+                summary="Property listings are currently unavailable.",
+                cards=[],
+                filters={},
+                llm_response=llm_response,
+                response_type='llm_chat'
+            )
 
-    q = query_in.query
-    top_k = query_in.top_k or 10
-    
-    filters = parse_filters_from_text(q)
-    print(f"Extracted filters: {filters}")
+        filters = parse_filters_from_text(query_in.query)
+        logger.info(f"Extracted filters: {filters}")
 
-    has_filters = any(v is not None for v in filters.values())
-    
-    df = DATA.copy()
-
-    initial_filters_applied = False
-    if filters.get('city') and 'parsed_city' in df.columns:
-        df = df[df['parsed_city'].str.contains(filters['city'], case=False, na=False)]
-        initial_filters_applied = True
-    if filters.get('locality') and 'parsed_locality' in df.columns:
-        df = df[df['parsed_locality'].str.contains(filters['locality'], case=False, na=False)]
-        initial_filters_applied = True
-    if filters.get('bhk') and 'customBHK' in df.columns:
-        df = df[df['customBHK'].str.contains(filters['bhk'], case=False, na=False)]
-        initial_filters_applied = True
-    if filters.get('budget') and 'price_num' in df.columns:
-        df = df[df['price_num'].notna() & (df['price_num'] <= filters['budget'])]
-        initial_filters_applied = True
-    if filters.get('possession') and 'possession_status' in df.columns:
-        df = df[df['possession_status'].str.contains(filters['possession'], case=False, na=False)]
-        initial_filters_applied = True
-    if filters.get('project_name') and 'projectName' in df.columns:
-        df = df[df['projectName'].str.contains(filters['project_name'], case=False, na=False)]
-        initial_filters_applied = True
-    
-    print(f"After filtering: {len(df)} results")
-        
-    expanded = False
-    if df.shape[0] == 0 and initial_filters_applied:
-        expanded = True
         df = DATA.copy()
+        initial_filters_applied = False
 
+        # Apply filters
         if filters.get('city') and 'parsed_city' in df.columns:
             df = df[df['parsed_city'].str.contains(filters['city'], case=False, na=False)]
+            initial_filters_applied = True
+        if filters.get('locality') and 'parsed_locality' in df.columns:
+            df = df[df['parsed_locality'].str.contains(filters['locality'], case=False, na=False)]
+            initial_filters_applied = True
         if filters.get('bhk') and 'customBHK' in df.columns:
             df = df[df['customBHK'].str.contains(filters['bhk'], case=False, na=False)]
+            initial_filters_applied = True
         if filters.get('budget') and 'price_num' in df.columns:
             df = df[df['price_num'].notna() & (df['price_num'] <= filters['budget'])]
+            initial_filters_applied = True
         if filters.get('possession') and 'possession_status' in df.columns:
             df = df[df['possession_status'].str.contains(filters['possession'], case=False, na=False)]
+            initial_filters_applied = True
+        if filters.get('project_name') and 'projectName' in df.columns:
+            df = df[df['projectName'].str.contains(filters['project_name'], case=False, na=False)]
+            initial_filters_applied = True
 
-    if df.shape[0] > 0 and (initial_filters_applied or expanded):
-        summary = summarize_results(df, filters, expanded=expanded)
-        cards = build_cards(df, top_k=top_k)
-        return SearchResponse(summary=summary, cards=cards, filters=filters, response_type='search_results')
-    else:
-        if not GOOGLE_API_KEY or not llm_chat_chain:
-            raise HTTPException(status_code=500, detail="No search results and GOOGLE_API_KEY is not set.")
+        logger.info(f"Filtered results: {len(df)} properties")
 
-        llm_response_text = await llm_chat_chain.ainvoke({"query": q})
-        return SearchResponse(
-            summary=f"I couldn't find specific properties matching '{q}' in our database.",
-            cards=[],
-            filters=filters,
-            llm_response=llm_response_text,
-            response_type='llm_chat'
-        )
+        # Expand search if no results
+        expanded = False
+        if df.shape[0] == 0 and initial_filters_applied:
+            expanded = True
+            df = DATA.copy()
+            
+            # Apply only broad filters
+            if filters.get('city') and 'parsed_city' in df.columns:
+                df = df[df['parsed_city'].str.contains(filters['city'], case=False, na=False)]
+            if filters.get('bhk') and 'customBHK' in df.columns:
+                df = df[df['customBHK'].str.contains(filters['bhk'], case=False, na=False)]
 
-@app.get("/")
-async def root():
-    return {"message": "Property Search API is running", "data_loaded": not DATA.empty, "total_records": len(DATA)}
+        # Return results or LLM response
+        if df.shape[0] > 0 and (initial_filters_applied or expanded):
+            summary = summarize_results(df, filters, expanded=expanded)
+            cards = build_cards(df, top_k=query_in.top_k)
+            return SearchResponse(
+                summary=summary, 
+                cards=cards, 
+                filters=filters, 
+                response_type='search_results'
+            )
+        else:
+            if not llm_chat_chain:
+                return SearchResponse(
+                    summary=f"No properties found matching '{query_in.query}'.",
+                    cards=[],
+                    filters=filters,
+                    response_type='no_results'
+                )
 
+            llm_response = await llm_chat_chain.ainvoke({"query": query_in.query})
+            return SearchResponse(
+                summary=f"No properties found matching your criteria.",
+                cards=[],
+                filters=filters,
+                llm_response=llm_response,
+                response_type='llm_chat'
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Search error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Search failed. Please try again.")
+
+# Startup event
+@app.on_event("startup")
+async def startup_event():
+    """Load data on startup."""
+    global DATA
+    try:
+        DATA = load_data()
+        logger.info("Application startup complete")
+    except Exception as e:
+        logger.error(f"Failed to load data on startup: {e}")
+        # Don't fail startup, allow app to run with empty data
+
+# Main entry point
 if __name__ == '__main__':
-    if not os.path.exists(CSV_DIR):
-        print(f"ERROR: Data directory '{CSV_DIR}' not found!")
-        print(f"Please create it and place CSV files inside.")
-    
-    if not GOOGLE_API_KEY:
-        print("=" * 70)
-        print("WARNING: GOOGLE_API_KEY environment variable is NOT SET.")
-        print("LLM functionality will be disabled. Set it to enable AI chat.")
-        print("=" * 70)
-
-    uvicorn.run(app, host='0.0.0.0', port=8000)
+    uvicorn.run(
+        "app:app",
+        host='0.0.0.0',
+        port=PORT,
+        log_level="info",
+        access_log=True
+    )

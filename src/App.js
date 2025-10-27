@@ -25,6 +25,9 @@ import PriceChangeIcon from '@mui/icons-material/PriceChange';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import BuildIcon from '@mui/icons-material/Build';
 
+// Update this to point to your Render backend
+const API_BASE_URL = 'https://property-chat-search.onrender.com';
+
 const theme = createTheme({
   palette: {
     primary: {
@@ -68,11 +71,28 @@ export default function App() {
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [connectionError, setConnectionError] = useState(false);
   const messagesEndRef = useRef(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
+
+  // Check backend health on mount
+  useEffect(() => {
+    const checkBackend = async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/`);
+        if (res.ok) {
+          setConnectionError(false);
+        }
+      } catch (e) {
+        console.error('Backend connection failed:', e);
+        setConnectionError(true);
+      }
+    };
+    checkBackend();
+  }, []);
 
   async function send() {
     if (!input.trim()) return;
@@ -80,9 +100,10 @@ export default function App() {
     const userMsg = { role: 'user', text: input };
     setMessages((m) => [...m, userMsg]);
     setLoading(true);
+    setConnectionError(false);
 
     try {
-      const res = await fetch('/search', {
+      const res = await fetch(`${API_BASE_URL}/search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: input, top_k: 10 }),
@@ -107,11 +128,12 @@ export default function App() {
       setMessages((m) => [...m, bot]);
     } catch (e) {
       console.error('Search failed:', e);
+      setConnectionError(true);
       setMessages((m) => [
         ...m,
         {
           role: 'assistant',
-          text: 'Sorry — the search failed. Please try again later.',
+          text: 'Sorry — the search failed. The backend service might be starting up (this can take 30-60 seconds on Render free tier). Please try again in a moment.',
           error: true
         }
       ]);
@@ -292,6 +314,11 @@ export default function App() {
             <Typography variant="subtitle1" color="text.secondary">
               AI-powered property search with natural language queries
             </Typography>
+            {connectionError && (
+              <Alert severity="warning" sx={{ mt: 2, maxWidth: 600, mx: 'auto' }}>
+                Backend service is warming up. This may take 30-60 seconds on first request.
+              </Alert>
+            )}
           </Box>
 
           <Box
