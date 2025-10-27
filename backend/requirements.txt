@@ -1,8 +1,13 @@
 fastapi
-uvicorn[standard]
+uvicorn
 pandas
-sentence-transformers
-scikit-learn
-faiss-cpu
+pydantic
+python-dotenv
 langchain
+langchain-core
 langchain-google-genai
+google-generativeai
+httpx
+requests
+regex
+typing-extensions
