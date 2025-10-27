@@ -26,7 +26,7 @@ import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import BuildIcon from '@mui/icons-material/Build';
 
 // Update this to point to your Render backend
-const API_BASE_URL = 'https://property-chat-search-1.onrender.com';
+const API_BASE_URL = 'https://property-chat-search-3.onrender.com';
 
 const theme = createTheme({
   palette: {
