@@ -13,19 +13,18 @@ import {
   Chip,
   Avatar,
   Link,
-  IconButton,
+  Alert,
 } from '@mui/material';
 import { createTheme, ThemeProvider } from '@mui/material/styles';
 import SendIcon from '@mui/icons-material/Send';
 import PersonIcon from '@mui/icons-material/Person';
-import ComputerIcon from '@mui/icons-material/Computer';
+import SmartToyIcon from '@mui/icons-material/SmartToy';
 import LocationOnIcon from '@mui/icons-material/LocationOn';
 import HomeWorkIcon from '@mui/icons-material/HomeWork';
 import PriceChangeIcon from '@mui/icons-material/PriceChange';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
-import BuildIcon from '@mui/icons-material/Build'; // For 'Under Construction'
+import BuildIcon from '@mui/icons-material/Build';
 
-// Define a custom MUI theme
 const theme = createTheme({
   palette: {
     primary: {
@@ -43,10 +42,10 @@ const theme = createTheme({
       fontWeight: 600,
     },
     body1: {
-      fontSize: '0.9rem',
+      fontSize: '0.95rem',
     },
     subtitle1: {
-      fontSize: '0.8rem',
+      fontSize: '0.85rem',
       color: '#777',
     },
   },
@@ -54,9 +53,10 @@ const theme = createTheme({
     MuiCard: {
       styleOverrides: {
         root: {
-          transition: 'transform 0.2s ease-in-out',
+          transition: 'transform 0.2s ease-in-out, box-shadow 0.2s ease-in-out',
           '&:hover': {
             transform: 'translateY(-5px)',
+            boxShadow: '0 8px 16px rgba(0,0,0,0.15)',
           },
         },
       },
@@ -70,7 +70,6 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const messagesEndRef = useRef(null);
 
-  // Scroll to the bottom of the messages container whenever messages update
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
@@ -93,12 +92,29 @@ export default function App() {
         throw new Error(`HTTP error! Status: ${res.status}`);
       }
 
-      const j = await res.json();
-      const bot = { role: 'assistant', text: j.summary, cards: j.cards };
+      const data = await res.json();
+      
+      // Handle both search results and LLM chat responses
+      const bot = {
+        role: 'assistant',
+        text: data.summary,
+        cards: data.cards || [],
+        llm_response: data.llm_response || null,
+        response_type: data.response_type || 'search_results',
+        filters: data.filters || {}
+      };
+      
       setMessages((m) => [...m, bot]);
     } catch (e) {
       console.error('Search failed:', e);
-      setMessages((m) => [...m, { role: 'assistant', text: 'Sorry — search failed. Please try again later.' }]);
+      setMessages((m) => [
+        ...m,
+        {
+          role: 'assistant',
+          text: 'Sorry — the search failed. Please try again later.',
+          error: true
+        }
+      ]);
     } finally {
       setLoading(false);
       setInput('');
@@ -109,89 +125,157 @@ export default function App() {
     <Box key={i} sx={{ mb: 3 }}>
       <Box sx={{ display: 'flex', alignItems: 'center', mb: 1 }}>
         <Avatar sx={{ bgcolor: m.role === 'user' ? 'primary.main' : 'secondary.main', mr: 1 }}>
-          {m.role === 'user' ? <PersonIcon /> : <ComputerIcon />}
+          {m.role === 'user' ? <PersonIcon /> : <SmartToyIcon />}
         </Avatar>
         <Typography variant="subtitle1" sx={{ fontWeight: m.role === 'user' ? 600 : 700 }}>
-          {m.role === 'user' ? 'You' : 'Assistant'}
+          {m.role === 'user' ? 'You' : 'AI Assistant'}
         </Typography>
       </Box>
+      
       <Paper
         variant="outlined"
         sx={{
           p: 2,
-          ml: m.role === 'user' ? 6 : 0, // Indent user message slightly
-          mr: m.role === 'assistant' ? 6 : 0, // Indent assistant message slightly
-          bgcolor: m.role === 'user' ? '#e3f2fd' : '#ffffff', // Light blue for user, white for bot
+          ml: m.role === 'user' ? 6 : 0,
+          mr: m.role === 'assistant' ? 6 : 0,
+          bgcolor: m.role === 'user' ? '#e3f2fd' : '#ffffff',
           borderRadius: m.role === 'user' ? '20px 20px 0 20px' : '20px 20px 20px 0',
           borderColor: m.role === 'user' ? 'primary.light' : 'grey.300',
         }}
       >
-        <Typography variant="body1">{m.text}</Typography>
-        {m.cards && m.cards.length > 0 && (
-          <Box sx={{ mt: 2 }}>
-            <Typography variant="h6" gutterBottom>
-              Explore Properties:
+        {m.error && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {m.text}
+          </Alert>
+        )}
+        
+        {!m.error && (
+          <>
+            <Typography variant="body1" sx={{ mb: m.llm_response || (m.cards && m.cards.length > 0) ? 2 : 0 }}>
+              {m.text}
             </Typography>
-            <Grid container spacing={2}>
-              {m.cards.map((c, idx) => (
-                <Grid item xs={12} sm={6} md={4} key={idx}>
-                  <Card elevation={2} sx={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-                    <CardContent sx={{ flexGrow: 1 }}>
-                      <Typography variant="h6" component="div" sx={{ mb: 1, fontWeight: 600 }}>
-                        {c.title || 'N/A'}
-                      </Typography>
-                      <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
-                        <LocationOnIcon sx={{ fontSize: 16, mr: 0.5, color: 'text.secondary' }} />
-                        <Typography variant="body2" color="text.secondary">
-                          {c.city_locality || 'N/A'}
-                        </Typography>
-                      </Box>
-                      <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
-                        <HomeWorkIcon sx={{ fontSize: 16, mr: 0.5, color: 'text.secondary' }} />
-                        <Typography variant="body2">
-                          BHK: <Chip label={c.bhk || 'N/A'} size="small" sx={{ ml: 0.5 }} />
-                        </Typography>
-                      </Box>
-                      <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
-                        <PriceChangeIcon sx={{ fontSize: 16, mr: 0.5, color: 'text.secondary' }} />
-                        <Typography variant="body2">
-                          Price: <Chip label={c.price || 'N/A'} size="small" sx={{ ml: 0.5 }} />
-                        </Typography>
-                      </Box>
-                      <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
-                        {c.possession_status === 'Ready' ? (
-                          <CheckCircleOutlineIcon sx={{ fontSize: 16, mr: 0.5, color: 'success.main' }} />
-                        ) : (
-                          <BuildIcon sx={{ fontSize: 16, mr: 0.5, color: 'warning.main' }} />
-                        )}
-                        <Typography variant="body2">
-                          Status: <Chip label={c.possession_status || 'Unknown'} size="small" sx={{ ml: 0.5 }} />
-                        </Typography>
-                      </Box>
-                      {c.amenities && c.amenities.length > 0 && (
-                        <Box sx={{ mt: 1 }}>
-                          <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.5 }}>
-                            Amenities:
+
+            {/* Display LLM chat response if present */}
+            {m.llm_response && (
+              <Paper 
+                elevation={0} 
+                sx={{ 
+                  p: 2, 
+                  bgcolor: 'grey.50', 
+                  borderLeft: '4px solid',
+                  borderColor: 'secondary.main',
+                  mb: 2 
+                }}
+              >
+                <Typography variant="body2" sx={{ fontStyle: 'italic' }}>
+                  {m.llm_response}
+                </Typography>
+              </Paper>
+            )}
+
+            {/* Display property cards if present */}
+            {m.cards && m.cards.length > 0 && (
+              <Box sx={{ mt: 2 }}>
+                <Typography variant="h6" gutterBottom sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  <HomeWorkIcon /> Properties Found ({m.cards.length})
+                </Typography>
+                <Grid container spacing={2}>
+                  {m.cards.map((c, idx) => (
+                    <Grid item xs={12} sm={6} md={4} key={idx}>
+                      <Card elevation={2} sx={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+                        <CardContent sx={{ flexGrow: 1 }}>
+                          <Typography variant="h6" component="div" sx={{ mb: 1.5, fontWeight: 600, color: 'primary.main' }}>
+                            {c.title || 'Property'}
                           </Typography>
-                          {c.amenities.map((amenity, aIdx) => (
-                            <Chip key={aIdx} label={amenity} size="small" sx={{ mr: 0.5, mb: 0.5 }} />
-                          ))}
-                        </Box>
-                      )}
-                      <Link
-                        href={c.cta}
-                        target="_blank" // Open in new tab
-                        rel="noopener noreferrer" // Security best practice for target="_blank"
-                        sx={{ mt: 2, display: 'inline-block' }}
-                      >
-                        View Project
-                      </Link>
-                    </CardContent>
-                  </Card>
+                          
+                          <Box sx={{ display: 'flex', alignItems: 'center', mb: 1 }}>
+                            <LocationOnIcon sx={{ fontSize: 18, mr: 0.5, color: 'text.secondary' }} />
+                            <Typography variant="body2" color="text.secondary">
+                              {c.city_locality || 'Location not specified'}
+                            </Typography>
+                          </Box>
+                          
+                          {c.project_name && (
+                            <Typography variant="body2" color="text.secondary" sx={{ mb: 1, fontStyle: 'italic' }}>
+                              Project: {c.project_name}
+                            </Typography>
+                          )}
+                          
+                          <Box sx={{ display: 'flex', alignItems: 'center', mb: 1 }}>
+                            <HomeWorkIcon sx={{ fontSize: 18, mr: 0.5, color: 'text.secondary' }} />
+                            <Chip 
+                              label={c.bhk || 'N/A'} 
+                              size="small" 
+                              color="primary" 
+                              variant="outlined"
+                            />
+                          </Box>
+                          
+                          <Box sx={{ display: 'flex', alignItems: 'center', mb: 1 }}>
+                            <PriceChangeIcon sx={{ fontSize: 18, mr: 0.5, color: 'text.secondary' }} />
+                            <Chip 
+                              label={c.price || 'Price not listed'} 
+                              size="small" 
+                              color="success"
+                            />
+                          </Box>
+                          
+                          <Box sx={{ display: 'flex', alignItems: 'center', mb: 1.5 }}>
+                            {c.possession_status === 'Ready' ? (
+                              <CheckCircleOutlineIcon sx={{ fontSize: 18, mr: 0.5, color: 'success.main' }} />
+                            ) : (
+                              <BuildIcon sx={{ fontSize: 18, mr: 0.5, color: 'warning.main' }} />
+                            )}
+                            <Chip 
+                              label={c.possession_status || 'Unknown'} 
+                              size="small" 
+                              color={c.possession_status === 'Ready' ? 'success' : 'warning'}
+                              variant="outlined"
+                            />
+                          </Box>
+                          
+                          {c.amenities && c.amenities.length > 0 && (
+                            <Box sx={{ mt: 1, mb: 1.5 }}>
+                              <Typography variant="caption" sx={{ fontWeight: 600, display: 'block', mb: 0.5 }}>
+                                Amenities:
+                              </Typography>
+                              <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}>
+                                {c.amenities.slice(0, 3).map((amenity, aIdx) => (
+                                  <Chip 
+                                    key={aIdx} 
+                                    label={amenity} 
+                                    size="small" 
+                                    variant="outlined"
+                                  />
+                                ))}
+                              </Box>
+                            </Box>
+                          )}
+                          
+                          <Link
+                            href={c.cta}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            sx={{ 
+                              mt: 'auto',
+                              display: 'inline-block',
+                              fontWeight: 600,
+                              textDecoration: 'none',
+                              '&:hover': {
+                                textDecoration: 'underline'
+                              }
+                            }}
+                          >
+                            View Details →
+                          </Link>
+                        </CardContent>
+                      </Card>
+                    </Grid>
+                  ))}
                 </Grid>
-              ))}
-            </Grid>
-          </Box>
+              </Box>
+            )}
+          </>
         )}
       </Paper>
     </Box>
@@ -199,19 +283,21 @@ export default function App() {
 
   return (
     <ThemeProvider theme={theme}>
-      <Container maxWidth="md" sx={{ py: 4, bgcolor: 'background.default', minHeight: '100vh' }}>
-        <Paper elevation={3} sx={{ p: 3, borderRadius: '12px' }}>
-          <Typography variant="h4" component="h1" gutterBottom align="center" sx={{ mb: 3, color: 'primary.dark' }}>
-            Property Chat + Search
-            <Typography variant="subtitle1" color="text.secondary">
-              (AI-powered prototype)
+      <Container maxWidth="lg" sx={{ py: 4, bgcolor: 'background.default', minHeight: '100vh' }}>
+        <Paper elevation={3} sx={{ p: 3, borderRadius: '16px' }}>
+          <Box sx={{ textAlign: 'center', mb: 3 }}>
+            <Typography variant="h4" component="h1" gutterBottom sx={{ color: 'primary.dark', fontWeight: 700 }}>
+              🏠 Property Search Assistant
             </Typography>
-          </Typography>
+            <Typography variant="subtitle1" color="text.secondary">
+              AI-powered property search with natural language queries
+            </Typography>
+          </Box>
 
           <Box
             sx={{
               border: '1px solid #e0e0e0',
-              borderRadius: '8px',
+              borderRadius: '12px',
               p: 2,
               minHeight: 450,
               maxHeight: 600,
@@ -222,18 +308,27 @@ export default function App() {
           >
             {messages.length === 0 && (
               <Box sx={{ textAlign: 'center', mt: 10, color: 'text.secondary' }}>
-                <Typography variant="h6">Start your property search!</Typography>
-                <Typography variant="body2">
-                  Try "2BHK under ₹1.5 Cr in Mumbai" or "Ready to move apartments in Bangalore"
+                <SmartToyIcon sx={{ fontSize: 64, color: 'primary.light', mb: 2 }} />
+                <Typography variant="h6" gutterBottom>
+                  Start your property search!
                 </Typography>
+                <Typography variant="body2" sx={{ mb: 2 }}>
+                  Try queries like:
+                </Typography>
+                <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, alignItems: 'center' }}>
+                  <Chip label="2BHK under ₹1.5 Cr in Mumbai" variant="outlined" />
+                  <Chip label="Ready to move apartments in Pune" variant="outlined" />
+                  <Chip label="3BHK in Chembur with parking" variant="outlined" />
+                  <Chip label="What are the best areas to buy property in Pune?" variant="outlined" />
+                </Box>
               </Box>
             )}
             {messages.map(renderMessage)}
             {loading && (
-              <Box sx={{ display: 'flex', justifyContent: 'center', mt: 2 }}>
-                <CircularProgress size={24} />
-                <Typography variant="body2" sx={{ ml: 1, color: 'text.secondary' }}>
-                  Searching...
+              <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', mt: 2 }}>
+                <CircularProgress size={24} sx={{ mr: 1 }} />
+                <Typography variant="body2" color="text.secondary">
+                  Searching properties...
                 </Typography>
               </Box>
             )}
@@ -244,7 +339,7 @@ export default function App() {
             <TextField
               fullWidth
               variant="outlined"
-              placeholder="Search: e.g. 2BHK under ₹1.2 Cr in Pune near Kharadi"
+              placeholder="Ask anything about properties or search: e.g., 2BHK under ₹1.2 Cr in Pune near Kharadi"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyPress={(e) => {
@@ -254,9 +349,8 @@ export default function App() {
               }}
               sx={{
                 '& .MuiOutlinedInput-root': {
-                  borderRadius: '25px',
+                  borderRadius: '28px',
                   bgcolor: '#fff',
-                  pr: 0.5, // Space for the send button if we put it inside
                 },
               }}
             />
@@ -267,12 +361,13 @@ export default function App() {
               disabled={loading || !input.trim()}
               endIcon={loading ? <CircularProgress color="inherit" size={20} /> : <SendIcon />}
               sx={{
-                borderRadius: '25px',
-                minWidth: '100px', // Ensure button has a decent width
-                py: '10px',
+                borderRadius: '28px',
+                minWidth: '110px',
+                py: '12px',
+                px: 3,
               }}
             >
-              Send
+              {loading ? 'Sending' : 'Send'}
             </Button>
           </Box>
         </Paper>

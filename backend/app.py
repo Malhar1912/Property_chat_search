@@ -1,35 +1,41 @@
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import pandas as pd
 import re
 import os
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Optional, Dict, Any
 import uvicorn
 
 # LangChain Imports
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.runnables import RunnablePassthrough
 
-# --- Configuration for Gemini ---
-# IMPORTANT: Set your Google API key as an environment variable
-# For example, in your terminal before running the app:
-# export GOOGLE_API_KEY="YOUR_API_KEY_HERE"
-# Or, if you're using a .env file (needs `python-dotenv`):
-# from dotenv import load_dotenv
-# load_dotenv() # Call this at the very beginning
-# GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
-# If you don't set it, LangChain/Gemini will look for it in the environment
+# Configuration
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 
 if not GOOGLE_API_KEY:
     print("WARNING: GOOGLE_API_KEY environment variable not set. LLM features may not work.")
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CSV_DIR = os.path.join(BASE_DIR, "data")
 
-
+# Define CSV paths
+PROJECT_CSV = os.path.join(CSV_DIR, "project.csv")
+CONFIG_CSV = os.path.join(CSV_DIR, "ProjectConfiguration.csv")
+VARIANT_CSV = os.path.join(CSV_DIR, "ProjectConfigurationVariant.csv")
 
 app = FastAPI(title='Property Chat + Search')
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 class QueryIn(BaseModel):
     query: str
@@ -49,53 +55,29 @@ class SearchResponse(BaseModel):
     summary: str
     cards: List[Card]
     filters: Dict[str, Optional[Any]]
-    # Added for LLM responses
     llm_response: Optional[str] = None
-    response_type: str # 'search_results' or 'llm_chat'
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CSV_DIR = os.path.join(BASE_DIR, "data")
-
-PROJECT_CSV = os.path.join(CSV_DIR, "projects.csv")
-CONFIG_CSV = os.path.join(CSV_DIR, "ProjectConfiguration.csv")
-VARIANT_CSV = os.path.join(CSV_DIR, "ProjectConfigurationVariant.csv")
+    response_type: str
 
 def load_data() -> pd.DataFrame:
-    """Loads and merges data from various CSVs, then enriches it."""
-    # These variables (PROJECT_CSV, CONFIG_CSV, VARIANT_CSV) are already defined globally
-    # and we are only *reading* them here in the try block, so no 'global' keyword needed initially.
+    """Loads and merges data from various CSVs."""
     try:
-        global CSV_DIR, PROJECT_CSV, CONFIG_CSV, VARIANT_CSV
-        PROJECT_CSV = "data\projects.csv"
-        CONFIG_CSV = "data\ProjectConfiguration.csv"
-        VARIANT_CSV = "data\ProjectConfigurationVariant.csv"
+        print(f"Loading data from: {CSV_DIR}")
+        print(f"PROJECT_CSV: {PROJECT_CSV}")
+        print(f"File exists: {os.path.exists(PROJECT_CSV)}")
+        
         proj = pd.read_csv(PROJECT_CSV, low_memory=False)
         config = pd.read_csv(CONFIG_CSV, low_memory=False)
         variant = pd.read_csv(VARIANT_CSV, low_memory=False)
-    except FileNotFoundError as e:
-        # Check alternative path if initial fails
-        # Assuming `BASE_DIR` is correct, and we're looking for 'data' inside 'backend'
-        alt_csv_dir = os.path.join(BASE_DIR, 'data')
-        project_csv_alt = os.path.join(alt_csv_dir, 'project.csv')
         
-        if os.path.exists(project_csv_alt):
-            # ONLY declare global here, right before re-assigning these global variables
-            # This is where we want to change the module-level paths if the initial load failed.
-            
-            CSV_DIR = alt_csv_dir # Re-assign the global CSV_DIR
-            PROJECT_CSV = project_csv_alt # Re-assign the global PROJECT_CSV
-            CONFIG_CSV = os.path.join(CSV_DIR, 'ProjectConfiguration.csv') # Re-calculate using new global CSV_DIR
-            VARIANT_CSV = os.path.join(CSV_DIR, 'ProjectConfigurationVariant.csv') # Re-calculate using new global CSV_DIR
-            
-            print(f"Attempting to load data from {CSV_DIR} due to initial failure.")
-            proj = pd.read_csv(PROJECT_CSV, low_memory=False) # Now read with the new global paths
-            config = pd.read_csv(CONFIG_CSV, low_memory=False)
-            variant = pd.read_csv(VARIANT_CSV, low_memory=False)
-        else:
-            raise RuntimeError(f"Required CSV file not found: {e.filename}. Please ensure 'data' directory is correct and files exist in either parent/data or backend/data.") from e
+        print(f"Loaded {len(proj)} projects, {len(config)} configs, {len(variant)} variants")
+    except FileNotFoundError as e:
+        print(f"ERROR: CSV file not found: {e}")
+        raise RuntimeError(f"Required CSV file not found. Please ensure data directory exists at {CSV_DIR}") from e
     except Exception as e:
+        print(f"ERROR loading CSV files: {e}")
         raise RuntimeError(f"Error loading CSV files: {e}") from e
 
-    # Clean column names by stripping whitespace
+    # Clean column names
     proj.columns = [c.strip() for c in proj.columns]
     config.columns = [c.strip() for c in config.columns]
     variant.columns = [c.strip() for c in variant.columns]
@@ -108,9 +90,6 @@ def load_data() -> pd.DataFrame:
         if pd.isna(slug) or not isinstance(slug, str): return None
         parts = slug.split('-')
         for p in reversed(parts[-5:]):
-            if p.isalpha() and len(p) > 1:
-                return p.title()
-        for p in reversed(parts):
             if p.isalpha() and len(p) > 1:
                 return p.title()
         return None
@@ -164,11 +143,11 @@ def load_data() -> pd.DataFrame:
         return 'Unknown'
 
     enriched['possession_status'] = enriched.apply(possession_status, axis=1)
-
     enriched['customBHK'] = enriched.get('customBHK', pd.Series([''] * len(enriched))).fillna('')
     enriched['type'] = enriched.get('type', pd.Series([''] * len(enriched))).fillna('')
     enriched['projectName'] = enriched.get('projectName', pd.Series([''] * len(enriched))).fillna('')
 
+    print(f"Data loaded successfully: {len(enriched)} total records")
     return enriched
 
 # Load data once at startup
@@ -177,7 +156,6 @@ try:
 except RuntimeError as e:
     print(f"Failed to load initial data: {e}")
     DATA = pd.DataFrame()
-
 
 def parse_budget(q: str) -> Optional[int]:
     s = q.replace(',', '')
@@ -257,7 +235,7 @@ def parse_filters_from_text(q: str) -> Dict[str, Optional[Any]]:
 
     return dict(city=city, bhk=bhk, budget=budget, possession=possession, locality=locality, project_name=project_name)
 
-def build_cards(df: pd.DataFrame, top_k: int = 10) -> List[Card]: # Changed return type
+def build_cards(df: pd.DataFrame, top_k: int = 10) -> List[Card]:
     cards = []
     for _, r in df.head(top_k).iterrows():
         title = r.get('projectName','') or r.get('projectName_proj','') or '' 
@@ -292,17 +270,17 @@ def build_cards(df: pd.DataFrame, top_k: int = 10) -> List[Card]: # Changed retu
 
         slug = r.get('slug') or ''
         
-        c = {
-            'title': title,
-            'city_locality': city_local,
-            'bhk': bhk,
-            'price': price_fmt,
-            'project_name': r.get('projectName',''),
-            'possession_status': r.get('possession_status','Unknown'),
-            'amenities': amenities_list,
-            'cta': f"/project/{slug}"
-        }
-        cards.append(Card(**c)) # Instantiate Pydantic Card model
+        c = Card(
+            title=title,
+            city_locality=city_local,
+            bhk=bhk,
+            price=price_fmt,
+            project_name=r.get('projectName',''),
+            possession_status=r.get('possession_status','Unknown'),
+            amenities=amenities_list,
+            cta=f"/project/{slug}"
+        )
+        cards.append(c)
     return cards
 
 def summarize_results(df: pd.DataFrame, filters: Dict[str, Optional[Any]], expanded: bool = False) -> str:
@@ -356,37 +334,39 @@ def summarize_results(df: pd.DataFrame, filters: Dict[str, Optional[Any]], expan
         
     return ' '.join(parts)
 
+# Initialize LLM if API key is available
+llm = None
+llm_chat_chain = None
 
-# --- LangChain Integration ---
-# Initialize the LLM
-llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.3, google_api_key=GOOGLE_API_KEY)
+if GOOGLE_API_KEY:
+    try:
+        llm = ChatGoogleGenerativeAI(model="gemini-1.5-flash", temperature=0.3, google_api_key=GOOGLE_API_KEY)
+        llm_chat_prompt = ChatPromptTemplate.from_messages([
+            ("system", """You are a helpful and friendly property assistant.
+            If the user asks a specific property search query (e.g., "3BHK in Pune under 1 Crore"), prioritize using the search functionality by extracting filters.
+            If the query is conversational or asks general knowledge questions about real estate or living, respond naturally.
+            Do not make up property details; if you cannot find specific properties, state so.
+            Keep your answers concise and informative.
+            """),
+            ("human", "{query}")
+        ])
+        llm_chat_chain = llm_chat_prompt | llm | StrOutputParser()
+        print("LLM initialized successfully")
+    except Exception as e:
+        print(f"Failed to initialize LLM: {e}")
 
-# Define the LLM Chain for general chat
-# We'll use a prompt that helps it understand its role
-llm_chat_prompt = ChatPromptTemplate.from_messages([
-    ("system", """You are a helpful and friendly property assistant.
-    If the user asks a specific property search query (e.g., "3BHK in Pune under 1 Crore"), prioritize using the search functionality by extracting filters.
-    If the query is conversational or asks general knowledge questions about real estate or living, respond naturally.
-    Do not make up property details; if you cannot find specific properties, state so.
-    Keep your answers concise and informative.
-    """),
-    ("human", "{query}")
-])
-
-llm_chat_chain = llm_chat_prompt | llm | StrOutputParser()
-
-
-@app.post('/search', response_model=SearchResponse) # Specify response_model
+@app.post('/search', response_model=SearchResponse)
 async def search(query_in: QueryIn):
     """API endpoint to search for properties based on a natural language query."""
+    print(f"Received query: {query_in.query}")
+    
     if DATA.empty:
-        # If data is not loaded, we can still try to engage LLM for general queries
-        if not GOOGLE_API_KEY:
-            raise HTTPException(status_code=500, detail="Data not loaded and GOOGLE_API_KEY is not set. Cannot process query.")
+        if not GOOGLE_API_KEY or not llm_chat_chain:
+            raise HTTPException(status_code=500, detail="Data not loaded and GOOGLE_API_KEY is not set.")
         
-        llm_response_text = await llm_chat_chain.ainvoke({"query": query_in.query + " (Note: Property data is currently unavailable, so please answer generally.)"})
+        llm_response_text = await llm_chat_chain.ainvoke({"query": query_in.query + " (Note: Property data is currently unavailable.)"})
         return SearchResponse(
-            summary="Apologies, property listings are currently unavailable.",
+            summary="Property listings are currently unavailable.",
             cards=[],
             filters={},
             llm_response=llm_response_text,
@@ -397,8 +377,8 @@ async def search(query_in: QueryIn):
     top_k = query_in.top_k or 10
     
     filters = parse_filters_from_text(q)
+    print(f"Extracted filters: {filters}")
 
-    # Check if any significant filters were extracted
     has_filters = any(v is not None for v in filters.values())
     
     df = DATA.copy()
@@ -422,6 +402,8 @@ async def search(query_in: QueryIn):
     if filters.get('project_name') and 'projectName' in df.columns:
         df = df[df['projectName'].str.contains(filters['project_name'], case=False, na=False)]
         initial_filters_applied = True
+    
+    print(f"After filtering: {len(df)} results")
         
     expanded = False
     if df.shape[0] == 0 and initial_filters_applied:
@@ -436,39 +418,37 @@ async def search(query_in: QueryIn):
             df = df[df['price_num'].notna() & (df['price_num'] <= filters['budget'])]
         if filters.get('possession') and 'possession_status' in df.columns:
             df = df[df['possession_status'].str.contains(filters['possession'], case=False, na=False)]
-        # locality and project_name are intentionally skipped here if initial search failed
 
-    # --- Decision Logic: Use LLM for chat or proceed with search results ---
     if df.shape[0] > 0 and (initial_filters_applied or expanded):
-        # Found relevant search results based on filters
         summary = summarize_results(df, filters, expanded=expanded)
         cards = build_cards(df, top_k=top_k)
         return SearchResponse(summary=summary, cards=cards, filters=filters, response_type='search_results')
     else:
-        # No concrete search results, or query wasn't a search query
-        # Engage the LLM for a conversational response
-        if not GOOGLE_API_KEY:
-            # If no API key, cannot use LLM, return generic failure
-            raise HTTPException(status_code=500, detail="No search results and GOOGLE_API_KEY is not set. Cannot provide LLM-powered response.")
+        if not GOOGLE_API_KEY or not llm_chat_chain:
+            raise HTTPException(status_code=500, detail="No search results and GOOGLE_API_KEY is not set.")
 
         llm_response_text = await llm_chat_chain.ainvoke({"query": q})
         return SearchResponse(
-            summary=f"I couldn't find specific properties matching '{q}' in our database. Perhaps you're looking for something else?",
+            summary=f"I couldn't find specific properties matching '{q}' in our database.",
             cards=[],
             filters=filters,
             llm_response=llm_response_text,
             response_type='llm_chat'
         )
 
+@app.get("/")
+async def root():
+    return {"message": "Property Search API is running", "data_loaded": not DATA.empty, "total_records": len(DATA)}
+
 if __name__ == '__main__':
     if not os.path.exists(CSV_DIR):
-        print(f"Warning: Data directory '{CSV_DIR}' not found. Please create it and place CSVs inside.")
+        print(f"ERROR: Data directory '{CSV_DIR}' not found!")
+        print(f"Please create it and place CSV files inside.")
     
-    # Check if GOOGLE_API_KEY is set when running directly
     if not GOOGLE_API_KEY:
-        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
-        print("!!! WARNING: GOOGLE_API_KEY environment variable is NOT SET.      !!!")
-        print("!!! LLM functionality will be disabled. Set it to enable AI chat. !!!")
-        print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        print("=" * 70)
+        print("WARNING: GOOGLE_API_KEY environment variable is NOT SET.")
+        print("LLM functionality will be disabled. Set it to enable AI chat.")
+        print("=" * 70)
 
     uvicorn.run(app, host='0.0.0.0', port=8000)
